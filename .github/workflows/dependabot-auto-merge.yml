@@ -1,0 +1,130 @@
+name: Dependabot auto-merge
+
+# Dependabot이 연 PR 가운데 patch·minor 업데이트이고 다른 검사가 모두 통과한 것만 squash 병합합니다.
+# private 저장소의 무료 요금제에서는 GitHub 기본 auto-merge와 branch protection을 쓸 수 없으므로,
+# PR마다 러너를 붙잡고 기다리지 않고 하루 두 번 열린 PR을 훑어 이미 끝난 검사 결과로 판단합니다.
+# 병합하지 않을 PR에는 no-auto-merge 라벨을 붙이면 건너뜁니다.
+
+on:
+  schedule:
+    - cron: "17 6,18 * * *" # 매일 03:17, 15:17 (KST)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "병합하지 않고 대상만 확인"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Merge eligible Dependabot PRs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          set -uo pipefail
+
+          out() { echo "$*"; echo "- $*" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
+
+          # 두 버전 사이의 변경 폭: patch / minor / major / unknown
+          # 0.x 버전의 minor 변경은 호환성이 깨질 수 있어 major로 보고,
+          # 베타 같은 프리릴리스가 끼면 prerelease로 표시해 직접 검토하게 둡니다.
+          bump_level() {
+            local a="${1#v}" b="${2#v}" a1 a2 a3 b1 b2 b3 n
+            a="${a%%+*}"; b="${b%%+*}"
+            if [[ "$a" == *-* || "$b" == *-* ]]; then echo prerelease; return; fi
+            IFS=. read -r a1 a2 a3 _ <<<"$a"
+            IFS=. read -r b1 b2 b3 _ <<<"$b"
+            a2=${a2:-0}; a3=${a3:-0}; b2=${b2:-0}; b3=${b3:-0}
+            for n in "$a1" "$a2" "$a3" "$b1" "$b2" "$b3"; do
+              [[ "$n" =~ ^[0-9]+$ ]] || { echo unknown; return; }
+            done
+            if (( 10#$a1 != 10#$b1 )); then echo major
+            elif (( 10#$a1 == 0 && 10#$a2 != 10#$b2 )); then echo major
+            elif (( 10#$a2 != 10#$b2 )); then echo minor
+            elif (( 10#$a3 != 10#$b3 )); then echo patch
+            else echo unknown; fi
+          }
+
+          # 텍스트에서 "from A to B" 쌍을 뽑아 "A B" 줄로 출력
+          pairs() {
+            grep -oE 'from [^ ]+ to [^ ]+' | sed -E 's/^from ([^ ]+) to ([^ ]+)$/\1 \2/; s/[.,]$//'
+          }
+
+          prs=$(gh api "repos/$REPO/pulls?state=open&per_page=100" \
+            --jq '.[] | select(.user.login == "dependabot[bot]" and .draft == false) | .number') || exit 1
+          if [ -z "$prs" ]; then out "열린 Dependabot PR이 없습니다."; exit 0; fi
+
+          for n in $prs; do
+            pr=$(gh api "repos/$REPO/pulls/$n") || { out "#$n: PR 정보를 읽지 못해 건너뜀"; continue; }
+            title=$(jq -r .title <<<"$pr")
+            sha=$(jq -r .head.sha <<<"$pr")
+
+            if jq -e '[.labels[].name] | index("no-auto-merge")' <<<"$pr" >/dev/null; then
+              out "#$n: no-auto-merge 라벨이 있어 건너뜀"; continue
+            fi
+
+            # Dependabot이 아닌 사람이 커밋을 더한 PR은 사람이 직접 판단하도록 둡니다.
+            others=$(gh api "repos/$REPO/pulls/$n/commits?per_page=100" \
+              --jq '[.[] | select(.author.login != "dependabot[bot]")] | length') || others=1
+            if [ "$others" != 0 ]; then out "#$n: Dependabot 외 커밋이 있어 건너뜀"; continue; fi
+
+            # 업데이트 폭 판정: 제목의 from/to, 없으면(묶음 PR) 본문의 Updates 줄
+            pl=$(printf '%s\n' "$title" | pairs)
+            [ -n "$pl" ] || pl=$(jq -r '.body // ""' <<<"$pr" | grep -E '^Updates `' | pairs)
+            if [ -z "$pl" ]; then out "#$n: 버전 정보를 읽지 못해 건너뜀 ($title)"; continue; fi
+            level="patch"
+            while read -r f t; do
+              l=$(bump_level "$f" "$t")
+              case "$l" in
+                major|prerelease|unknown) level=$l; break ;;
+                minor) level=minor ;;
+              esac
+            done <<<"$pl"
+            if [ "$level" != patch ] && [ "$level" != minor ]; then
+              out "#$n: $level 업데이트라 직접 검토 필요 ($title)"; continue
+            fi
+
+            # 검사 결과: 최소 하나는 있어야 하고, 모두 끝났고, 실패가 없어야 합니다.
+            runs=$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" \
+              --jq '[.check_runs[] | {name, status, conclusion}]') || { out "#$n: 검사 결과를 읽지 못해 건너뜀"; continue; }
+            total=$(jq length <<<"$runs")
+            pending=$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")
+            bad=$(jq -r '[.[] | select(.status == "completed" and ((.conclusion // "") as $c | ["success","skipped","neutral"] | index($c) | not)) | .name] | join(", ")' <<<"$runs")
+            read -r sstate scount < <(gh api "repos/$REPO/commits/$sha/status" --jq '"\(.state) \(.total_count)"') || { sstate=unknown; scount=1; }
+            if [ "$total" -eq 0 ] && [ "$scount" -eq 0 ]; then out "#$n: 실행된 검사가 없어 건너뜀"; continue; fi
+            if [ -n "$bad" ]; then out "#$n: 실패한 검사가 있어 건너뜀 ($bad)"; continue; fi
+            if [ "$scount" -gt 0 ] && [ "$sstate" != success ]; then
+              [ "$sstate" = pending ] && { out "#$n: 검사가 아직 진행 중이라 다음 회차로 미룸"; continue; }
+              out "#$n: 상태 검사 결과가 $sstate 라 건너뜀"; continue
+            fi
+            if [ "$pending" -gt 0 ]; then out "#$n: 검사가 아직 진행 중이라 다음 회차로 미룸"; continue; fi
+
+            if [ "$(jq -r .mergeable <<<"$pr")" = false ]; then
+              out "#$n: 충돌이 있어 건너뜀 (Dependabot rebase 후 다음 회차에 다시 확인)"; continue
+            fi
+
+            if [ "$DRY_RUN" = true ]; then
+              out "#$n: 병합 대상 ($level) $title"; continue
+            fi
+            if gh pr merge "$n" --repo "$REPO" --squash --match-head-commit "$sha"; then
+              out "#$n: 병합 완료 ($level) $title"
+            else
+              out "#$n: 병합 실패 ($title)"
+            fi
+          done
