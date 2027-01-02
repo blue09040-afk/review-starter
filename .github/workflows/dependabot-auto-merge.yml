@@ -85,8 +85,9 @@ jobs:
             if [ "$others" != 0 ]; then out "#$n: Dependabot 외 커밋이 있어 건너뜀"; continue; fi
 
             # 업데이트 폭 판정: 제목의 from/to, 없으면(묶음 PR) 본문의 Updates 줄
-            pl=$(printf '%s\n' "$title" | pairs)
-            [ -n "$pl" ] || pl=$(jq -r '.body // ""' <<<"$pr" | grep -E '^Updates `' | pairs)
+            # 제목이나 본문에 버전이 없으면 grep이 실패하는데, Actions의 bash -e 때문에 그대로 종료되지 않도록 || true를 붙입니다.
+            pl=$(printf '%s\n' "$title" | pairs || true)
+            [ -n "$pl" ] || pl=$(jq -r '.body // ""' <<<"$pr" | grep -E '^Updates `' | pairs || true)
             if [ -z "$pl" ]; then out "#$n: 버전 정보를 읽지 못해 건너뜀 ($title)"; continue; fi
             level="patch"
             while read -r f t; do
